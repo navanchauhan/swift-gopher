@@ -82,7 +82,9 @@ final class GopherRequestProcessor {
             let fileType = getFileType(fileExtension: path.pathExtension)
             if fileType == .text || fileType == .html {
                 do {
-                    return .text(try String(contentsOfFile: path.path, encoding: .utf8))
+                    // Older text and DOS art is not UTF-8, so send it as it is.
+                    let data = try Data(contentsOf: path)
+                    return String(data: data, encoding: .utf8).map { .text($0) } ?? .data(data)
                 } catch {
                     logger.error("Error reading file: \(path.path) Error: \(error)")
                     return .menu("3Error reading file...\t\terror.host\t1\r\n")

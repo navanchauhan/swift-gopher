@@ -34,6 +34,19 @@ final class GopherHelpersTests: XCTestCase {
         XCTAssertEqual(getFileType(fileExtension: "mp3"), .sound)
         XCTAssertEqual(getFileType(fileExtension: "mp4"), .movie)
         XCTAssertEqual(getFileType(fileExtension: "unknown"), .binary)
+        for (type, extensions) in [
+            GopherItemType.text: ["markdown", "ANS", "nfo", "csv", "json", "swift", "ics", "gmi"],
+            .html: ["htm", "xhtml"],
+            .doc: ["rtf", "xml", "atom", "rss", "docx", "epub", "odt"],
+            .image: ["webp", "heic", "avif", "tiff", "svg"],
+            .sound: ["m4a", "flac", "ogg", "opus", "aiff", "mid"],
+            .movie: ["m4v", "mkv", "webm", "mpg"],
+            .binhex: ["hqx"],
+            .uuencoded: ["uue"],
+            .binary: ["zip", "gz", "7z", "exe", "iso", "mod", ""],
+        ] {
+            for name in extensions { XCTAssertEqual(getFileType(fileExtension: name), type, name) }
+        }
     }
 
     func testFileTypeToGopherItemMapping() {
@@ -90,6 +103,12 @@ final class GopherHelpersTests: XCTestCase {
 
         item.parsedItemType = .error
         XCTAssertEqual(itemToImageType(item), "exclamationmark.triangle")
+
+        item.parsedItemType = .movie
+        XCTAssertEqual(itemToImageType(item), "film")
+
+        item.parsedItemType = .telnet
+        XCTAssertEqual(itemToImageType(item), "terminal")
 
         item.parsedItemType = .binary
         XCTAssertEqual(itemToImageType(item), "questionmark.square.dashed")

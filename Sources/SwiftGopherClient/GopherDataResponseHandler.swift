@@ -11,32 +11,25 @@ final class GopherDataResponseHandler: ChannelInboundHandler {
     private var accumulatedData = ByteBuffer()
     private var didComplete = false
     private var timeoutTask: Scheduled<Void>?
+    private var idleTask: Scheduled<Void>?
     private let message: String
-    private let timeout: TimeInterval?
-    private let maxResponseSize: Int?
+    private let limits: GopherRequestLimits
     private let completion: (Result<Data, Error>) -> Void
     private let logger = Logger(label: "com.navanchauhan.gopher.client.data-handler")
 
     init(
         message: String,
-        timeout: TimeInterval? = nil,
-        maxResponseSize: Int? = nil,
+        limits: GopherRequestLimits = GopherRequestLimits(),
         completion: @escaping (Result<Data, Error>) -> Void
     ) {
         self.message = message
-        self.timeout = timeout
-        self.maxResponseSize = maxResponseSize
+        self.limits = limits
         self.completion = completion
     }
 
     func channelActive(context: ChannelHandlerContext) {
-        if let timeout {
-            let loopBoundContext = NIOLoopBound(context, eventLoop: context.eventLoop)
-            let loopBoundSelf = NIOLoopBound(self, eventLoop: context.eventLoop)
-            timeoutTask = context.eventLoop.scheduleTask(in: .nanoseconds(Int64(timeout * 1_000_000_000))) {
-                loopBoundSelf.value.fail(context: loopBoundContext.value, error: GopherClientError.timedOut)
-            }
-        }
+        timeoutTask = fail(context: context, after: limits.timeout)
+        idleTask = fail(context: context, after: limits.idleTimeout)
 
         var buffer = context.channel.allocator.buffer(capacity: message.utf8.count)
         buffer.writeString(message)
@@ -48,13 +41,17 @@ final class GopherDataResponseHandler: ChannelInboundHandler {
         var buffer = unwrapInboundIn(data)
         accumulatedData.writeBuffer(&buffer)
 
-        if let maxResponseSize, accumulatedData.readableBytes > maxResponseSize {
+        idleTask?.cancel()
+        idleTask = fail(context: context, after: limits.idleTimeout)
+
+        if let maxResponseSize = limits.maxResponseSize, accumulatedData.readableBytes > maxResponseSize {
             fail(context: context, error: GopherClientError.responseTooLarge(limit: maxResponseSize))
         }
     }
 
     func channelInactive(context: ChannelHandlerContext) {
         timeoutTask?.cancel()
+        idleTask?.cancel()
         guard !didComplete else { return }
         didComplete = true
         var copy = accumulatedData
@@ -63,11 +60,21 @@ final class GopherDataResponseHandler: ChannelInboundHandler {
 
     func errorCaught(context: ChannelHandlerContext, error: Error) {
         logger.info("Error: \(error)")
-        fail(context: context, error: error)
+        fail(context: context, error: GopherClientError.connectionLost)
+    }
+
+    private func fail(context: ChannelHandlerContext, after seconds: TimeInterval?) -> Scheduled<Void>? {
+        guard let seconds else { return nil }
+        let loopBoundContext = NIOLoopBound(context, eventLoop: context.eventLoop)
+        let loopBoundSelf = NIOLoopBound(self, eventLoop: context.eventLoop)
+        return context.eventLoop.scheduleTask(in: .nanoseconds(Int64(seconds * 1_000_000_000))) {
+            loopBoundSelf.value.fail(context: loopBoundContext.value, error: GopherClientError.timedOut)
+        }
     }
 
     private func fail(context: ChannelHandlerContext, error: Error) {
         timeoutTask?.cancel()
+        idleTask?.cancel()
         guard !didComplete else {
             context.close(promise: nil)
             return

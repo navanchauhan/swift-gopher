@@ -16,7 +16,8 @@ import NIO
 import NIOTransportServices
 #endif
 
-enum GopherClientError: Error, Sendable {
+/// Why a request failed.
+public enum GopherClientError: Error, Equatable, Sendable {
     case invalidPort
     case resolveFailed(Int32)
     case socketFailed(Int32)
@@ -24,8 +25,46 @@ enum GopherClientError: Error, Sendable {
     case sendFailed(Int32)
     case receiveFailed(Int32)
     case invalidResponse
+    /// The server could not be reached.
+    case cannotConnect(host: String)
+    /// The connection broke before the server finished.
+    case connectionLost
     case timedOut
     case responseTooLarge(limit: Int)
+}
+
+extension GopherClientError: LocalizedError {
+    public var errorDescription: String? {
+        switch self {
+        case .invalidPort: return "The port is not between 1 and 65535."
+        case .resolveFailed: return "The server's address could not be found."
+        case .socketFailed, .connectFailed: return "Could not connect to the server."
+        case .cannotConnect(let host): return "Could not connect to \(host)."
+        case .sendFailed, .receiveFailed, .connectionLost: return "The connection was interrupted."
+        case .invalidResponse: return "The server sent an unexpected response."
+        case .timedOut: return "The server took too long to respond."
+        case .responseTooLarge(let limit): return "The response is larger than \(limit) bytes."
+        }
+    }
+}
+
+/// How long to wait for a server and how much to accept from it. `nil` means no limit.
+public struct GopherRequestLimits: Equatable, Sendable {
+    /// Seconds a whole request may take, from connecting to the last byte.
+    public var timeout: TimeInterval?
+    /// Seconds to wait for a connection, or for more data. Unlike `timeout`, this does not
+    /// stop a large download that is slow but still arriving.
+    public var idleTimeout: TimeInterval?
+    /// Bytes accepted in one response.
+    public var maxResponseSize: Int?
+
+    public init(timeout: TimeInterval? = nil, idleTimeout: TimeInterval? = nil, maxResponseSize: Int? = nil) {
+        self.timeout = timeout
+        self.idleTimeout = idleTimeout
+        self.maxResponseSize = maxResponseSize
+    }
+
+    var connectTimeout: TimeInterval? { [timeout, idleTimeout].compactMap { $0 }.min() }
 }
 
 public enum GopherResponseKind: Sendable {
@@ -62,6 +101,53 @@ final class SingleResultCompletion<Value>: @unchecked Sendable {
     }
 }
 
+/// Lets a task cancel a request that may not have started yet.
+private final class RunningRequest: @unchecked Sendable {
+    private let lock = NSLock()
+    private var isCancelled = false
+    private var stop: (@Sendable () -> Void)?
+
+    func started(_ stop: @escaping @Sendable () -> Void) {
+        lock.lock()
+        let isCancelled = self.isCancelled
+        if !isCancelled { self.stop = stop }
+        lock.unlock()
+        if isCancelled { stop() }
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let stop = self.stop
+        self.stop = nil
+        lock.unlock()
+        stop?()
+    }
+}
+
+#if !os(Windows)
+/// The channels a request has opened, so that cancelling can close them.
+private final class OpenConnection: @unchecked Sendable {
+    private let lock = NSLock()
+    private var channels: [Channel]? = []
+
+    func add(_ channel: Channel) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        guard channels != nil else { throw CancellationError() }
+        channels?.append(channel)
+    }
+
+    func close() {
+        lock.lock()
+        let open = channels
+        channels = nil
+        lock.unlock()
+        for channel in open ?? [] { channel.close(promise: nil) }
+    }
+}
+#endif
+
 /// `GopherClient` is a class for handling network connections and requests to Gopher servers.
 ///
 /// This client utilizes Swift NIO for efficient, non-blocking network operations. It automatically
@@ -74,12 +160,15 @@ final class SingleResultCompletion<Value>: @unchecked Sendable {
 public class GopherClient {
     private let logger = Logger(label: "com.navanchauhan.gopher.client")
 
+    /// The limits for requests that do not bring their own.
+    public let limits: GopherRequestLimits
+
     /// Maximum time a single request may take, from connecting to receiving the last byte.
     /// `nil` means no limit.
-    public let timeout: TimeInterval?
+    public var timeout: TimeInterval? { limits.timeout }
 
     /// Maximum number of bytes accepted in a single response. `nil` means no limit.
-    public let maxResponseSize: Int?
+    public var maxResponseSize: Int? { limits.maxResponseSize }
 
     #if !os(Windows)
     /// The event loop group used for managing network operations.
@@ -93,9 +182,13 @@ public class GopherClient {
     /// - Parameters:
     ///   - timeout: Maximum time a request may take before failing. Defaults to no limit.
     ///   - maxResponseSize: Maximum response size in bytes before failing. Defaults to no limit.
-    public init(timeout: TimeInterval? = nil, maxResponseSize: Int? = nil) {
-        self.timeout = timeout
-        self.maxResponseSize = maxResponseSize
+    public convenience init(timeout: TimeInterval? = nil, maxResponseSize: Int? = nil) {
+        self.init(limits: GopherRequestLimits(timeout: timeout, maxResponseSize: maxResponseSize))
+    }
+
+    /// Initializes a client whose requests all use the given limits by default.
+    public init(limits: GopherRequestLimits) {
+        self.limits = limits
         #if os(Windows)
             _ = WindowsSockets.initialize()
         #else
@@ -152,25 +245,37 @@ public class GopherClient {
         as responseKind: GopherResponseKind = .menu,
         completion: @escaping (Result<GopherClientResponse, Error>) -> Void
     ) {
+        start(to: host, port: port, message: message, limits: limits) { result in
+            completion(result.map { Self.response(from: $0, as: responseKind) })
+        }
+    }
+
+    /// Starts a request and returns a closure that stops it.
+    @discardableResult
+    private func start(
+        to host: String,
+        port: Int,
+        message: String,
+        limits: GopherRequestLimits,
+        completion: @escaping (Result<Data, Error>) -> Void
+    ) -> @Sendable () -> Void {
         guard (0...Int(UInt16.max)).contains(port) else {
             completion(.failure(GopherClientError.invalidPort))
-            return
+            return {}
         }
 
         #if os(Windows)
             completion(Result {
-                let data = try self.sendRawRequestSynchronously(to: host, port: port, message: message)
-                return Self.response(from: data, as: responseKind)
+                try self.sendRawRequestSynchronously(to: host, port: port, message: message, limits: limits)
             })
+            return {}
         #else
         let completionBox = SingleResultCompletion(completion)
-        let rawCompletionBox = SingleResultCompletion<Data> { result in
-            completionBox.complete(result.map { Self.response(from: $0, as: responseKind) })
+        let connection = OpenConnection()
+        var bootstrap = self.createDataBootstrap(message: message, limits: limits, connection: connection) {
+            completionBox.complete($0)
         }
-        var bootstrap = self.createDataBootstrap(message: message) { result in
-            rawCompletionBox.complete(result)
-        }
-        if let timeout {
+        if let timeout = limits.connectTimeout {
             // Bounds the connect attempt; the handler bounds the rest of the request.
             bootstrap = bootstrap.connectTimeout(.nanoseconds(Int64(timeout * 1_000_000_000)))
         }
@@ -182,8 +287,17 @@ public class GopherClient {
                     logger.info("Connection closed")
                 }
             case .failure(let error):
-                rawCompletionBox.complete(.failure(error))
+                logger.info("Could not connect: \(error)")
+                if case ChannelError.connectTimeout = error {
+                    completionBox.complete(.failure(GopherClientError.timedOut))
+                } else {
+                    completionBox.complete(.failure(GopherClientError.cannotConnect(host: host)))
+                }
             }
+        }
+        return {
+            completionBox.complete(.failure(CancellationError()))
+            connection.close()
         }
         #endif
     }
@@ -254,15 +368,31 @@ public class GopherClient {
 
     @available(macOS 10.15, iOS 13.0, tvOS 12.0, watchOS 6.0, visionOS 1.0, * )
     public func sendRawRequest(to host: String, port: Int = 70, message: String) async throws -> Data {
-        try await withCheckedThrowingContinuation { continuation in
-            sendRawRequest(to: host, port: port, message: message) { result in
-                switch result {
-                case .success(let data):
-                    continuation.resume(returning: data)
-                case .failure(let error):
-                    continuation.resume(throwing: error)
+        try await sendRawRequest(to: host, port: port, message: message, limits: limits)
+    }
+
+    /// Fetches the exact bytes a server sends, with limits for this request only.
+    ///
+    /// Cancelling the task closes the connection and throws `CancellationError`. On Windows
+    /// the request runs to its end first.
+    @available(macOS 10.15, iOS 13.0, tvOS 12.0, watchOS 6.0, visionOS 1.0, * )
+    public func sendRawRequest(
+        to host: String,
+        port: Int = 70,
+        message: String,
+        limits: GopherRequestLimits
+    ) async throws -> Data {
+        let request = RunningRequest()
+        return try await withTaskCancellationHandler {
+            try Task.checkCancellation()
+            return try await withCheckedThrowingContinuation { continuation in
+                let stop = start(to: host, port: port, message: message, limits: limits) { result in
+                    continuation.resume(with: result)
                 }
+                request.started(stop)
             }
+        } onCancel: {
+            request.cancel()
         }
     }
 
@@ -278,15 +408,17 @@ public class GopherClient {
     }
 
     #if os(Windows)
-    private func sendRawRequestSynchronously(to host: String, port: Int, message: String) throws -> Data {
+    private func sendRawRequestSynchronously(
+        to host: String, port: Int, message: String, limits: GopherRequestLimits
+    ) throws -> Data {
         guard (0...Int(UInt16.max)).contains(port) else {
             throw GopherClientError.invalidPort
         }
 
-        let deadline = timeout.map { Date().addingTimeInterval($0) }
+        let deadline = limits.timeout.map { Date().addingTimeInterval($0) }
         let socket = try WindowsSockets.connect(host: host, port: port)
         defer { closesocket(socket) }
-        if let timeout {
+        if let timeout = limits.connectTimeout {
             WindowsSockets.setTimeout(socket, seconds: timeout)
         }
 
@@ -319,7 +451,7 @@ public class GopherClient {
                 throw GopherClientError.receiveFailed(error)
             }
             response.append(receiveBuffer, count: Int(received))
-            if let maxResponseSize, response.count > maxResponseSize {
+            if let maxResponseSize = limits.maxResponseSize, response.count > maxResponseSize {
                 throw GopherClientError.responseTooLarge(limit: maxResponseSize)
             }
             if let deadline, Date() > deadline {
@@ -332,36 +464,32 @@ public class GopherClient {
     #else
     private func createDataBootstrap(
         message: String,
-        completion: @escaping (Result<Data, Error>) -> Void
+        limits: GopherRequestLimits,
+        connection: OpenConnection,
+        completion: @escaping @Sendable (Result<Data, Error>) -> Void
     ) -> NIOClientTCPBootstrapProtocol {
-        let handler = GopherDataResponseHandler(
-            message: message,
-            timeout: timeout,
-            maxResponseSize: maxResponseSize,
-            completion: completion
-        )
+        // Connecting can open one channel per address, so each one gets its own handler.
+        let initialize: @Sendable (Channel) -> EventLoopFuture<Void> = { channel in
+            channel.eventLoop.makeCompletedFuture {
+                try connection.add(channel)
+                try channel.pipeline.syncOperations.addHandler(
+                    GopherDataResponseHandler(message: message, limits: limits, completion: completion))
+            }
+        }
 
-        #if os(Linux)
-            return ClientBootstrap(group: group)
-                .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                .channelInitializer { channel in
-                    channel.pipeline.addHandler(handler)
-                }
-        #else
+        #if !os(Linux)
             if #available(macOS 10.14, iOS 12.0, tvOS 12.0, watchOS 6.0, visionOS 1.0, *) {
                 return NIOTSConnectionBootstrap(group: group)
                     .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                    .channelInitializer { channel in
-                        channel.pipeline.addHandler(handler)
-                    }
-            } else {
-                return ClientBootstrap(group: group)
-                    .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
-                    .channelInitializer { channel in
-                        channel.pipeline.addHandler(handler)
-                    }
+                    // Fail at once when the network is down or the server refuses, instead of
+                    // waiting for that to change until the timeout.
+                    .channelOption(NIOTSChannelOptions.waitForActivity, value: false)
+                    .channelInitializer(initialize)
             }
         #endif
+        return ClientBootstrap(group: group)
+            .channelOption(ChannelOptions.socketOption(.so_reuseaddr), value: 1)
+            .channelInitializer(initialize)
     }
 
     private func shutdownEventLoopGroup() {
