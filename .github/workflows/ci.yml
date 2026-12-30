@@ -19,7 +19,8 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        os: [ubuntu-latest, macos-latest, windows-latest]
+        # setup-swift does not support Ubuntu 26.04, which ubuntu-latest now means.
+        os: [ubuntu-24.04, macos-latest, windows-latest]
 
     steps:
       - name: Checkout

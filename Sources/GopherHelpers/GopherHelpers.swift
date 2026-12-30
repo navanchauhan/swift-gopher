@@ -106,7 +106,7 @@ public func getGopherFileType(item: String) -> GopherItemType {
         return .mirror
     case "g":
         return .gif
-    case "I":
+    case "I", "p":
         return .image
     case "T":
         return .tn3270Session
@@ -116,22 +116,14 @@ public func getGopherFileType(item: String) -> GopherItemType {
         return .movie
     case "<":
         return .sound
-    case "d":
+    case "d", "r", "P", "X":
         return .doc
     case "h":
         return .html
     case "i":
         return .info
-    case "p":
-        return .image
-    case "r":
-        return .doc
     case "s":
         return .sound
-    case "P":
-        return .doc
-    case "X":
-        return .doc
     default:
         return .info
     }
@@ -139,38 +131,31 @@ public func getGopherFileType(item: String) -> GopherItemType {
 
 public func getFileType(fileExtension: String) -> GopherItemType {
     switch fileExtension.lowercased() {
-    case "txt":
+    case "txt", "text", "md", "markdown", "asc", "ans", "nfo", "diz", "log", "csv", "tsv", "json",
+        "yaml", "yml", "toml", "ini", "conf", "css", "js", "c", "h", "cpp", "hpp", "m", "swift",
+        "py", "rb", "rs", "go", "java", "lua", "pl", "sh", "ics", "vcf", "gmi", "org", "rst", "tex",
+        "diff", "patch":
         return .text
-    case "md":
-        return .text
-    case "html":
+    case "html", "htm", "xhtml":
         return .html
-    case "pdf":
+    case "pdf", "rtf", "xml", "atom", "rss", "opml", "doc", "docx", "odt", "epub", "ps", "djvu",
+        "xls", "xlsx", "ods", "ppt", "pptx", "odp":
         return .doc
-    case "png":
-        return .image
     case "gif":
         return .gif
-    case "jpg":
-        return .image
-    case "jpeg":
+    case "png", "jpg", "jpeg", "webp", "heic", "heif", "avif", "jxl", "tif", "tiff", "svg", "ico",
+        "xbm", "xpm", "pcx":
         return .image
     case "bmp":
         return .bitmap
-    case "mp3":
+    case "mp3", "wav", "m4a", "aac", "flac", "ogg", "oga", "opus", "aif", "aiff", "au", "mid", "midi":
         return .sound
-    case "wav":
-        return .sound
-    case "mp4":
+    case "mp4", "m4v", "mov", "avi", "mkv", "webm", "mpg", "mpeg", "ogv", "wmv", "flv":
         return .movie
-    case "mov":
-        return .movie
-    case "avi":
-        return .movie
-    case "rtf":
-        return .doc
-    case "xml":
-        return .doc
+    case "hqx":
+        return .binhex
+    case "uu", "uue":
+        return .uuencoded
     default:
         return .binary
     }
@@ -252,7 +237,15 @@ public func itemToImageType(_ item: GopherItem) -> String {
     case .html:
         return "globe"
     case .movie:
-        return "videoprojector"
+        return "film"
+    case .search:
+        return "magnifyingglass"
+    case .telnet, .tn3270Session:
+        return "terminal"
+    case .nameserver:
+        return "person.crop.rectangle.stack"
+    case .binhex, .bindos, .uuencoded:
+        return "doc.zipper"
     default:
         return "questionmark.square.dashed"
     }

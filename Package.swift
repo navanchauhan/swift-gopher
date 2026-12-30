@@ -18,6 +18,7 @@ let clientDependencies: [Target.Dependency] = [
   .product(name: "Logging", package: "swift-log"),
   "GopherHelpers",
 ]
+let clientTestDependencies: [Target.Dependency] = ["SwiftGopherClient", "GopherHelpers"]
 #else
 let packageDependencies: [Package.Dependency] = [
   .package(url: "https://github.com/apple/swift-nio", from: "2.0.0"),
@@ -37,6 +38,11 @@ let clientDependencies: [Target.Dependency] = [
   .product(name: "NIOTransportServices", package: "swift-nio-transport-services"),
   .product(name: "Logging", package: "swift-log"),
   "GopherHelpers",
+]
+let clientTestDependencies: [Target.Dependency] = [
+  "SwiftGopherClient",
+  "GopherHelpers",
+  .product(name: "NIO", package: "swift-nio"),
 ]
 #endif
 
@@ -70,7 +76,7 @@ let package = Package(
     ),
     .testTarget(
       name: "SwiftGopherClientTests",
-      dependencies: ["SwiftGopherClient"]
+      dependencies: clientTestDependencies
     ),
     .testTarget(
       name: "GopherProxyTests",
